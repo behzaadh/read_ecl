@@ -1,193 +1,117 @@
+// Compares the example files with reference values exported from MATLAB (*.mtx)
 #include "read_ecl.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <fstream>
 #include <iostream>
-#include <algorithm>
-#include <cmath>
-#include <chrono>
+#include <string>
 
-bool AreSame(double x, double y)
+namespace
 {
-    return fabs(x - y) < 1.0e-9;
-};
 
-int main(void)
+    const std::string EXAMPLES = "../Examples/";
+
+    bool same(double expected, double actual)
+    {
+        return std::fabs(expected - actual) < 1.0e-9;
+    }
+
+    bool same(const std::string &expected, std::string actual)
+    {
+        actual.erase(std::remove(actual.begin(), actual.end(), ' '), actual.end());
+        return expected == actual;
+    }
+
+    // In the reference file, line i holds value i of every row. Returns false on any difference.
+    template <typename Map>
+    bool matches(const Map &data, const std::string &key, const std::string &reference)
+    {
+        const auto it = data.find(key);
+        if (it == data.end() || it->second.empty() || it->second[0].empty())
+        {
+            std::cerr << key << ": not found in the Eclipse file\n";
+            return false;
+        }
+        std::ifstream file(EXAMPLES + reference);
+        if (!file.is_open())
+        {
+            std::cerr << key << ": unable to open " << reference << '\n';
+            return false;
+        }
+
+        const auto &rows = it->second;
+        typename Map::mapped_type::value_type::value_type expected;
+        for (std::size_t i = 0; i < rows[0].size(); ++i)
+        {
+            for (std::size_t j = 0; j < rows.size(); ++j)
+            {
+                if (!(file >> expected))
+                {
+                    std::cerr << key << ": " << reference << " has too few values\n";
+                    return false;
+                }
+                if (!same(expected, rows[j].at(i)))
+                {
+                    std::cerr << key << ": row " << j << ", value " << i << " is " << rows[j][i]
+                              << ", expected " << expected << '\n';
+                    return false;
+                }
+            }
+        }
+        if (file >> expected)
+        {
+            std::cerr << key << ": " << reference << " has too many values\n";
+            return false;
+        }
+        std::cout << "Successfully read " << key << '\n';
+        return true;
+    }
+
+} // namespace
+
+int main()
 {
-    std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
-    READ_ECL INIT("../Examples/2D.INIT");
-    READ_ECL INSPEC("../Examples/2D.INSPEC");
-    READ_ECL RSSPEC("../Examples/2D.RSSPEC");
-    READ_ECL S0001("../Examples/2D.S0001");
-    READ_ECL SMSPEC("../Examples/2D.SMSPEC");
-    READ_ECL X0000("../Examples/2D.X0000");
-    READ_ECL EGRID("../Examples/SPE9.EGRID");
-    std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now();
-    std::cout << "Time elapsed = " << std::chrono::duration_cast<std::chrono::milliseconds>(end - begin).count() << "[ms]" << std::endl;
+    const auto begin = std::chrono::steady_clock::now();
+    const READ_ECL INIT(EXAMPLES + "2D.INIT");
+    const READ_ECL INSPEC(EXAMPLES + "2D.INSPEC");
+    const READ_ECL RSSPEC(EXAMPLES + "2D.RSSPEC");
+    const READ_ECL S0001(EXAMPLES + "2D.S0001");
+    const READ_ECL SMSPEC(EXAMPLES + "2D.SMSPEC");
+    const READ_ECL X0000(EXAMPLES + "2D.X0000");
+    const READ_ECL EGRID(EXAMPLES + "SPE9.EGRID");
+    const auto end = std::chrono::steady_clock::now();
+    std::cout << "Time elapsed = "
+              << std::chrono::duration_cast<std::chrono::milliseconds>(end - begin).count() << " [ms]\n";
 
-    std::ifstream fid_s("../Examples/PARAMS.mtx", std::ifstream::in);
+    bool ok = true;
+    ok &= matches(S0001.Data.DATA, "PARAMS", "PARAMS.mtx");
+    ok &= matches(X0000.Data.DATA, "SWAT", "SWAT.mtx");
+    ok &= matches(X0000.Data.DATA, "IWEL", "IWEL.mtx");
+    ok &= matches(INIT.Data.DATA, "DX", "DX.mtx");
+    ok &= matches(SMSPEC.Data.DATA, "DIMENS", "DIMENS.mtx");
+    ok &= matches(INSPEC.Data.HEADER, "NAME", "NAMES.mtx");
+    ok &= matches(RSSPEC.Data.HEADER, "TYPE", "TYPE.mtx");
 
-    if (fid_s.is_open()) {
-        for (int i = 0; i < S0001.Data.DATA["PARAMS"][0].size(); ++i) {
-            for (int j = 0; j < S0001.Data.DATA["PARAMS"].size(); ++j) {
-                double b;
-                fid_s >> b;
-                if (!AreSame(b, S0001.Data.DATA["PARAMS"][j][i])) {
-                    std::cerr << __LINE__ << ":Failed to read PARAMS matrix"  << std::endl;
-                    exit(0);
-                }
-            }
+    // The reference stores true as 1, the Eclipse file as -1
+    READ_ECL logihead = INIT;
+    for (auto &row : logihead.Data.DATA["LOGIHEAD"])
+    {
+        for (double &v : row)
+        {
+            v = v != 0;
         }
-        std::cout << "Successfully read PARAMS matrix!" << std::endl;
-    } else {
-        std::cerr << __LINE__ << ": unable to open PARAMS matrix"  << std::endl;
-        exit(0);
     }
-    fid_s.close();
+    ok &= matches(logihead.Data.DATA, "LOGIHEAD", "LOGIHEAD.mtx");
 
-    std::ifstream fid_SWAT("../Examples/SWAT.mtx", std::ifstream::in);
-
-    if (fid_SWAT.is_open()) {
-        for (int i = 0; i < X0000.Data.DATA["SWAT"][0].size(); ++i) {
-            for (int j = 0; j < X0000.Data.DATA["SWAT"].size(); ++j) {
-                double b;
-                fid_SWAT >> b;
-                if (!AreSame(b, X0000.Data.DATA["SWAT"][j][i])) {
-                    std::cerr << __LINE__ << ":Failed to read SWAT matrix"  << std::endl;
-                    exit(0);
-                }
-            }
-        }
-        std::cout << "Successfully read SWAT matrix!" << std::endl;
-    } else {
-        std::cerr << __LINE__ << ": unable to open SWAT matrix"  << std::endl;
-        exit(0);
+    // SPE9 is a 24 x 25 x 15 grid: 8 corner depths per cell, 6 values per pillar
+    const auto &grid = EGRID.Data.DATA;
+    if (!grid.count("ZCORN") || grid.at("ZCORN")[0].size() != 8u * 24 * 25 * 15 || !grid.count("COORD") || grid.at("COORD")[0].size() != 6u * 25 * 26)
+    {
+        std::cerr << "SPE9.EGRID: wrong ZCORN or COORD size\n";
+        ok = false;
     }
-    fid_SWAT.close();
 
-    std::ifstream fid_IWEL("../Examples/IWEL.mtx", std::ifstream::in);
-
-    if (fid_IWEL.is_open()) {
-        for (int i = 0; i < X0000.Data.DATA["IWEL"][0].size(); ++i) {
-            for (int j = 0; j < X0000.Data.DATA["IWEL"].size(); ++j) {
-                double b;
-                fid_IWEL >> b;
-                if (!AreSame(b, X0000.Data.DATA["IWEL"][j][i])) {
-                    std::cerr << __LINE__ << ":Failed to read IWEL matrix"  << std::endl;
-                    exit(0);
-                }
-            }
-        }
-        std::cout << "Successfully read IWEL matrix!" << std::endl;
-    } else {
-        std::cerr << __LINE__ << ": unable to open IWEL matrix"  << std::endl;
-        exit(0);
-    }
-    fid_IWEL.close();
-
-    std::ifstream fid_DX("../Examples/DX.mtx", std::ifstream::in);
-
-    if (fid_DX.is_open()) {
-        for (int i = 0; i < INIT.Data.DATA["DX"][0].size(); ++i) {
-            for (int j = 0; j < INIT.Data.DATA["DX"].size(); ++j) {
-                double b;
-                fid_DX >> b;
-                if (!AreSame(b, INIT.Data.DATA["DX"][j][i])) {
-                    std::cerr << __LINE__ << ":Failed to read DX matrix"  << std::endl;
-                    exit(0);
-                }
-            }
-        }
-        std::cout << "Successfully read DX matrix!" << std::endl;
-    } else {
-        std::cerr << __LINE__ << ": unable to open DX matrix"  << std::endl;
-        exit(0);
-    }
-    fid_DX.close();
-
-    std::ifstream fid_LOGIHEAD("../Examples/LOGIHEAD.mtx", std::ifstream::in);
-
-    if (fid_LOGIHEAD.is_open()) {
-        for (int i = 0; i < INIT.Data.DATA["LOGIHEAD"][0].size(); ++i) {
-            for (int j = 0; j < INIT.Data.DATA["LOGIHEAD"].size(); ++j) {
-                bool b;
-                fid_LOGIHEAD >> b;
-                bool c = INIT.Data.DATA["LOGIHEAD"][j][i];
-                if (b != c) {
-                    std::cerr << __LINE__ << ":Failed to read LOGIHEAD matrix"  << std::endl;
-                    exit(0);
-                }
-            }
-        }
-        std::cout << "Successfully read LOGIHEAD matrix!" << std::endl;
-    } else {
-        std::cerr << __LINE__ << ": unable to open LOGIHEAD matrix"  << std::endl;
-        exit(0);
-    }
-    fid_LOGIHEAD.close();
-
-    std::ifstream fid_NAMES("../Examples/NAMES.mtx", std::ifstream::in);
-
-    if (fid_NAMES.is_open()) {
-        for (int i = 0; i < INSPEC.Data.HEADER["NAME"][0].size(); ++i) {
-            for (int j = 0; j < INSPEC.Data.HEADER["NAME"].size(); ++j) {
-                std::string b;
-                fid_NAMES >> b;
-                std::string c = INSPEC.Data.HEADER["NAME"][j][i];
-                c.erase(std::remove(c.begin(), c.end(), ' '), c.end());
-                if (b != c) {
-                    std::cerr << __LINE__ << ":Failed to read LOGIHEAD matrix"  << std::endl;
-                    exit(0);
-                }
-            }
-        }
-        std::cout << "Successfully read NAMES matrix!" << std::endl;
-    } else {
-        std::cerr << __LINE__ << ": unable to open LOGIHEAD matrix"  << std::endl;
-        exit(0);
-    }
-    fid_NAMES.close();
-
-    std::ifstream fid_TYPE("../Examples/TYPE.mtx", std::ifstream::in);
-
-    if (fid_TYPE.is_open()) {
-        for (int i = 0; i < RSSPEC.Data.HEADER["TYPE"][0].size(); ++i) {
-            for (int j = 0; j < RSSPEC.Data.HEADER["TYPE"].size(); ++j) {
-                std::string b;
-                fid_TYPE >> b;
-                std::string c = RSSPEC.Data.HEADER["TYPE"][j][i];
-                c.erase(std::remove(c.begin(), c.end(), ' '), c.end());
-                if (b != c) {
-                    std::cerr << __LINE__ << ":Failed to read TYPE matrix"  << std::endl;
-                    exit(0);
-                }
-            }
-        }
-        std::cout << "Successfully read TYPE matrix!" << std::endl;
-    } else {
-        std::cerr << __LINE__ << ": unable to open TYPE matrix"  << std::endl;
-        exit(0);
-    }
-    fid_TYPE.close();
-
-    std::ifstream fid_DIMS("../Examples/DIMENS.mtx", std::ifstream::in);
-
-    if (fid_DIMS.is_open()) {
-        for (int i = 0; i < SMSPEC.Data.DATA["DIMENS"][0].size(); ++i) {
-            for (int j = 0; j < SMSPEC.Data.DATA["DIMENS"].size(); ++j) {
-                double b;
-                fid_DIMS >> b;
-                double c = SMSPEC.Data.DATA["DIMENS"][j][i];
-                if (!AreSame(b,c)) {
-                    std::cerr << __LINE__ << ":Failed to read DIMENS matrix"  << std::endl;
-                    exit(0);
-                }
-            }
-        }
-        std::cout << "Successfully read DIMENS matrix!" << std::endl;
-    } else {
-        std::cerr << __LINE__ << ": unable to open DIMENS matrix"  << std::endl;
-        exit(0);
-    }
-    fid_DIMS.close();
-
-    return 0;
+    return ok ? 0 : 1;
 }

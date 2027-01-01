@@ -1,69 +1,82 @@
 #ifndef READ_ECL_H
 #define READ_ECL_H
 
+#include <cstddef>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
-#include <memory>
-// More meaningful names for data type by aliasing existing data
-// typedef was replaced with using to make the code more readable
-// and consistent with the rest of the C++ language
-// shorturl.at/qGT16
+
 using BYTE = unsigned char;
 using Int1D = std::vector<int>;
 using Double1D = std::vector<double>;
 using Double2D = std::vector<std::vector<double>>;
 using String2D = std::vector<std::vector<std::string>>;
 
-struct SLB_DATA{
-    std::map<std::string, Double2D>     DATA;     // Double data
-    std::map<std::string, String2D>     HEADER;   // String/Char data
+/**
+ * @brief Everything read from one file, indexed by keyword.
+ *
+ * Keywords are stored without spaces ("SWAT", not "SWAT    "). Each keyword maps
+ * to a list of rows. What happens when a keyword occurs again depends on the file:
+ *
+ * - Files with steps (UNRST, recognized by SEQNUM, and RSSPEC): every occurrence is
+ *   a row. If the file has local grid refinements (LGRs), the global grid and each
+ *   LGR have their own rows, so the row number is not the step number.
+ * - INSPEC files: all occurrences are joined into one row, because these files split
+ *   one list over several arrays.
+ * - Other files: every occurrence is a row, so DATA["PARAMS"][3][0] is the first
+ *   value of the fourth PARAMS. Exception: while a keyword still has a single row,
+ *   an occurrence of a different length is appended to that row.
+ */
+struct SLB_DATA
+{
+    std::map<std::string, Double2D> DATA;   ///< INTE, REAL, DOUB and LOGI arrays, all as double (LOGI: 0 is false)
+    std::map<std::string, String2D> HEADER; ///< CHAR and C0nn arrays, padded with spaces as in the file
 };
 
 /**
  * @class READ_ECL
- * @brief A class for reading ECL files and extracting data.
+ * @brief Reads an unformatted (binary, big-endian) Eclipse output file.
  *
- * The READ_ECL class provides methods to read ECL files and extract various types of data from them.
- * It supports reading values, names, and vectors from the ECL file.
- * The class also provides a C interface for creating an instance and accessing it.
+ * The whole file is read by the constructor; the results are in #Data.
+ *
+ * Errors are reported on stderr, not thrown. If the file cannot be opened, #Data
+ * is empty. If the file is truncated or corrupt, #Data holds the arrays that
+ * precede the damage.
  */
-class READ_ECL {
+class READ_ECL
+{
 public:
+    /// Reads @p filename into #Data.
     READ_ECL(const std::string &filename);
+
+    /// Returns a copy of all rows of a numeric keyword; empty if the keyword is missing.
     Double2D value(const std::string &key);
+
+    /// Returns a copy of row @p col (zero-based); empty if the keyword or row is missing.
     std::vector<double> value(const std::string &key, int col);
+
+    /// Returns a copy of all rows of a character keyword; empty if the keyword is missing.
     String2D name(const std::string &key);
+
+    /// Returns a copy of row @p col (zero-based); empty if the keyword or row is missing.
     std::vector<std::string> name(const std::string &key, int col);
+
+    /// Prints a numeric keyword to stdout, one line per row.
     void printVector(const std::string &key);
+
+    /// The file contents. Prefer this over value() and name() to avoid copies.
     SLB_DATA Data;
 
-    // For c interface
+    /// Reads @p filename into the shared instance used by the C interface,
+    /// replacing the file that was loaded before.
     static void CreateInstance(const std::string &filename);
+
+    /// Returns the shared instance, or nullptr before the first CreateInstance().
     static std::shared_ptr<READ_ECL> getInstance();
 
 private:
-    std::vector<BYTE> byteArray(const char* filename);
-
-    std::string uChar2Str_b();
-
-    // Big-endian ordering to integer
-    int uChar2Int_b();
-
-    // Big-endian ordering to double
-    double uChar2Doub_b();
-
-    // Big-endian ordering to integer
-    float uChar2Real_b();
-
-    // skip next word
-    void skip();
-
-    std::vector<BYTE> _byteVector;
-    std::vector<BYTE> _temp4;
-    std::vector<BYTE> _temp8;
     static std::shared_ptr<READ_ECL> _instance;
-    int _i;
 };
 
 #endif // READ_ECL_H

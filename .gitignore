@@ -1,0 +1,62 @@
+# Build directories
+/build/
+/build-*/
+/cmake-build-*/
+/out/
+
+# CMake (in-source builds and local settings)
+CMakeCache.txt
+CMakeFiles/
+CMakeUserPresets.json
+CTestTestfile.cmake
+cmake_install.cmake
+install_manifest.txt
+compile_commands.json
+/Testing/
+_deps/
+.ninja_deps
+.ninja_log
+
+# Compiled objects, libraries and executables
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exp
+*.ilk
+*.pdb
+*.exe
+
+# Python module and caches
+*.pyd
+__pycache__/
+*.py[co]
+.venv/
+venv/
+
+# MATLAB
+*.mex*
+*.asv
+
+# Qt Creator
+CMakeLists.txt.user*
+.qtc/
+.qtc_clangd/
+.qtcreator/
+
+# Visual Studio / VS Code / CLion / clangd
+.vs/
+.vscode/
+.idea/
+.cache/
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*~
+*.swp

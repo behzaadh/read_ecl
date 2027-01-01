@@ -24,6 +24,8 @@ if (BUILD_SHARED_LIBS)
   SET(LIB_TYPE SHARED)
 endif()
 add_library(READ_ECL ${LIB_TYPE} ${READ_ECL_SOURCES})
+# MSVC exports nothing from a DLL by default
+set_target_properties(READ_ECL PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 
 SET(READ_ECL_Headers
 ${PROJECT_SOURCE_DIR}/src/read_ecl.h
@@ -32,9 +34,6 @@ ${PROJECT_SOURCE_DIR}/src/read_ecl.h
 # tests
 enable_testing()
 
-# subdirs
-add_subdirectory("${CMAKE_SOURCE_DIR}/Examples")
-add_subdirectory("${CMAKE_SOURCE_DIR}/Tests")
 OPTION(BUILD_PY_LIBS "Build python Libraries" OFF)
 
 if (BUILD_PY_LIBS)
@@ -43,7 +42,7 @@ if (BUILD_PY_LIBS)
 # https://stackoverflow.com/questions/50832434/python-and-c-pybind11-python-extension-module-import-error
     pybind11_add_module(
         read_ecl4py
-        "${CMAKE_SOURCE_DIR}/Src/read_ecl.py.cpp"
+        "${PROJECT_SOURCE_DIR}/src/read_ecl.py.cpp"
     )
 # Specifies sources to use when building a target and/or its dependents
     target_sources(read_ecl4py PRIVATE
@@ -51,10 +50,14 @@ if (BUILD_PY_LIBS)
     )
     target_link_libraries(
         read_ecl4py
-        LINK_PRIVATE pybind11::embed
+        LINK_PRIVATE pybind11::module
     )
 
 endif()
+
+# subdirs (after the python library, which the tests use)
+add_subdirectory("${PROJECT_SOURCE_DIR}/Examples")
+add_subdirectory("${PROJECT_SOURCE_DIR}/Tests")
 
 
 #OPTION(BUILD_MATLAB_API "Build MATLAB Data API" OFF)

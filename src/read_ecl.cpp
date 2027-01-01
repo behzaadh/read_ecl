@@ -1,370 +1,355 @@
-#include "READ_ECL.h"
-#include <iterator>
-#include <iostream>
-#include <fstream>
+#include "read_ecl.h"
+
 #include <algorithm>
-#include <vector>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <utility>
+
+/*
+ * File layout: a sequence of Fortran records, each enclosed by its length in
+ * bytes (4-byte integer) before and after. All numbers are big-endian.
+ *
+ *   header record   | 16 | keyword (8 chars) | count (int) | type (4 chars) | 16 |
+ *   data records    | n  | n bytes of values | n |     repeated until count is reached
+ */
+
+namespace
+{
+
+    constexpr std::size_t MARKER_SIZE = 4;  // record length before/after each record
+    constexpr std::size_t HEADER_SIZE = 16; // keyword + count + type
+
+    std::uint32_t decodeUInt(const BYTE *p)
+    {
+        return (std::uint32_t(p[0]) << 24) | (std::uint32_t(p[1]) << 16) | (std::uint32_t(p[2]) << 8) | std::uint32_t(p[3]);
+    }
+
+    std::int32_t decodeInt(const BYTE *p)
+    {
+        return static_cast<std::int32_t>(decodeUInt(p));
+    }
+
+    float decodeReal(const BYTE *p)
+    {
+        const std::uint32_t bits = decodeUInt(p);
+        float value;
+        std::memcpy(&value, &bits, sizeof value);
+        return value;
+    }
+
+    double decodeDouble(const BYTE *p)
+    {
+        const std::uint64_t bits = (std::uint64_t(decodeUInt(p)) << 32) | decodeUInt(p + 4);
+        double value;
+        std::memcpy(&value, &bits, sizeof value);
+        return value;
+    }
+
+    std::vector<BYTE> readFile(const std::string &filename)
+    {
+        std::ifstream file(filename, std::ios::binary | std::ios::ate);
+        if (!file.is_open())
+        {
+            std::cerr << "failed to open " << filename << '\n';
+            return {};
+        }
+
+        const std::streamoff size = file.tellg();
+        if (size <= 0)
+        {
+            return {};
+        }
+
+        std::vector<BYTE> bytes(static_cast<std::size_t>(size));
+        file.seekg(0, std::ios::beg);
+        file.read(reinterpret_cast<char *>(bytes.data()), size);
+        bytes.resize(static_cast<std::size_t>(file.gcount()));
+        return bytes;
+    }
+
+    // Steps through the records of a file, checking every length against the file size
+    class RecordReader
+    {
+    public:
+        explicit RecordReader(const std::vector<BYTE> &bytes) : _bytes(bytes) {}
+
+        std::size_t remaining() const { return _bytes.size() - _pos; }
+
+        // Returns the next record's contents, sets its size and moves past it
+        const BYTE *next(std::size_t &size)
+        {
+            if (remaining() < 2 * MARKER_SIZE)
+            {
+                throw std::runtime_error("unexpected end of file");
+            }
+            const BYTE *record = _bytes.data() + _pos;
+            size = decodeUInt(record);
+            if (size > remaining() - 2 * MARKER_SIZE)
+            {
+                throw std::runtime_error("unexpected end of file");
+            }
+            if (decodeUInt(record + MARKER_SIZE + size) != size)
+            {
+                throw std::runtime_error("mismatched record markers");
+            }
+            _pos += size + 2 * MARKER_SIZE;
+            return record + MARKER_SIZE;
+        }
+
+    private:
+        const std::vector<BYTE> &_bytes;
+        std::size_t _pos = 0;
+    };
+
+    // Bytes per value for a type such as INTE or CHAR; 0 if the type holds no values
+    std::size_t elementSize(const BYTE *type)
+    {
+        switch (type[0])
+        {
+        case 'I':
+        case 'L':
+        case 'R':
+            return 4;
+        case 'D':
+            return 8;
+        case 'C':
+            // CHAR is 8 characters, C0nn is nn characters
+            if (type[1] == '0' && type[2] >= '0' && type[2] <= '9' && type[3] >= '0' && type[3] <= '9')
+            {
+                return (type[2] - '0') * 10 + (type[3] - '0');
+            }
+            return 8;
+        default:
+            return 0;
+        }
+    }
+
+    // Reads the data records of one array, passing each value's address to append
+    template <typename T, typename Append>
+    std::vector<T> readValues(RecordReader &reader, std::size_t count, std::size_t width, Append append)
+    {
+        std::vector<T> values;
+        // A corrupt count must not cause a huge allocation
+        values.reserve(width ? std::min(count, reader.remaining() / width) : 0);
+
+        while (values.size() < count)
+        {
+            std::size_t size = 0;
+            const BYTE *record = reader.next(size);
+            if (width == 0 || size == 0 || size % width != 0 || size / width > count - values.size())
+            {
+                throw std::runtime_error("unexpected record length");
+            }
+            for (const BYTE *p = record; p != record + size; p += width)
+            {
+                append(values, p);
+            }
+        }
+        return values;
+    }
+
+    // What to do with a keyword that occurs again
+    enum class Repeat
+    {
+        NewRow,             // the file has steps, and joining would mix them
+        Join,               // the file splits one list over several arrays
+        JoinIfLengthDiffers // other files
+    };
+
+    // Decides from the arrays read so far. The keywords used here precede the first repeated array.
+    Repeat repeatRule(const SLB_DATA &data)
+    {
+        // SEQNUM starts each step of a multi-step restart file
+        if (data.DATA.count("SEQNUM"))
+        {
+            return Repeat::NewRow;
+        }
+        // ITIME starts with the step number in a restart index (RSSPEC). In an
+        // init index (INSPEC) it is -1, or there is no ITIME.
+        const auto itime = data.DATA.find("ITIME");
+        if (itime != data.DATA.end() && !itime->second[0].empty() && itime->second[0][0] >= 0)
+        {
+            return Repeat::NewRow;
+        }
+        // Only index files have POINTER
+        return data.DATA.count("POINTER") ? Repeat::Join : Repeat::JoinIfLengthDiffers;
+    }
+
+    // Adds one occurrence of a keyword; see SLB_DATA for the rule
+    template <typename T>
+    void store(std::map<std::string, std::vector<std::vector<T>>> &data, const std::string &keyword,
+               std::vector<T> &&values, Repeat repeat)
+    {
+        auto &rows = data[keyword];
+        const bool join = repeat == Repeat::Join || (repeat == Repeat::JoinIfLengthDiffers && rows.size() == 1 && rows[0].size() != values.size());
+        if (join && !rows.empty())
+        {
+            rows[0].insert(rows[0].end(), values.begin(), values.end());
+        }
+        else
+        {
+            rows.push_back(std::move(values));
+        }
+    }
+
+    void readArray(RecordReader &reader, SLB_DATA &data)
+    {
+        std::size_t size = 0;
+        const BYTE *header = reader.next(size);
+        if (size != HEADER_SIZE)
+        {
+            throw std::runtime_error("not an unformatted Eclipse file, or corrupt header");
+        }
+
+        std::string keyword(reinterpret_cast<const char *>(header), 8);
+        keyword.erase(std::remove(keyword.begin(), keyword.end(), ' '), keyword.end());
+
+        const std::int32_t signedCount = decodeInt(header + 8);
+        if (signedCount < 0)
+        {
+            throw std::runtime_error("negative array size for " + keyword);
+        }
+        const std::size_t count = static_cast<std::size_t>(signedCount);
+        const BYTE *type = header + 12;
+        const std::size_t width = elementSize(type);
+
+        const Repeat repeat = repeatRule(data);
+
+        using Doubles = std::vector<double>;
+        using Strings = std::vector<std::string>;
+
+        switch (type[0])
+        {
+        case 'L': // Logical is stored as an integer
+        case 'I':
+            store(data.DATA, keyword, readValues<double>(reader, count, width, [](Doubles &v, const BYTE *p)
+                                                         { v.push_back(decodeInt(p)); }),
+                  repeat);
+            break;
+        case 'R':
+            store(data.DATA, keyword, readValues<double>(reader, count, width, [](Doubles &v, const BYTE *p)
+                                                         { v.push_back(decodeReal(p)); }),
+                  repeat);
+            break;
+        case 'D':
+            store(data.DATA, keyword, readValues<double>(reader, count, width, [](Doubles &v, const BYTE *p)
+                                                         { v.push_back(decodeDouble(p)); }),
+                  repeat);
+            break;
+        case 'C':
+            store(data.HEADER, keyword, readValues<std::string>(reader, count, width, [width](Strings &v, const BYTE *p)
+                                                                { v.emplace_back(reinterpret_cast<const char *>(p), width); }),
+                  repeat);
+            break;
+        default: // MESS has no values
+            if (count > 0)
+            {
+                throw std::runtime_error("unknown data type for " + keyword);
+            }
+            break;
+        }
+    }
+
+    template <typename T>
+    const std::vector<std::vector<T>> *findRows(const std::map<std::string, std::vector<std::vector<T>>> &data,
+                                                const std::string &key)
+    {
+        const auto it = data.find(key);
+        if (it == data.end())
+        {
+            std::cerr << "Could not find " << key << '\n';
+            return nullptr;
+        }
+        return &it->second;
+    }
+
+    template <typename T>
+    std::vector<T> copyRow(const std::map<std::string, std::vector<std::vector<T>>> &data,
+                           const std::string &key, int col)
+    {
+        const auto *rows = findRows(data, key);
+        if (!rows)
+        {
+            return {};
+        }
+        if (col < 0 || static_cast<std::size_t>(col) >= rows->size())
+        {
+            std::cerr << "Index " << col << " is out of range for " << key << '\n';
+            return {};
+        }
+        return (*rows)[col];
+    }
+
+} // namespace
 
 std::shared_ptr<READ_ECL> READ_ECL::_instance;
 
-/**
- * @brief Constructs a new instance of the READ_ECL class.
- * 
- * @param filename The filename to read from.
- */
-READ_ECL::READ_ECL(const std::string &filename) : _temp4(4), _temp8(8), _i(0)
+READ_ECL::READ_ECL(const std::string &filename)
 {
-    _byteVector = byteArray(filename.c_str());
-
-    int     num   = 0;
-    int     wsize = 0;
-    std::string keyword;
-    _i += sizeof(int32_t);
-    while (_i < _byteVector.size()) {
-        keyword = uChar2Str_b();
-        // Function to remove all spaces from a given string
-        keyword.erase(std::remove(keyword.begin(), keyword.end(), ' '), keyword.end());
-        /*
-        std::replace(keyword.begin(), keyword.end(), '+', '_');
-        std::replace(keyword.begin(), keyword.end(), '-', '_');
-        */
-
-        num = uChar2Int_b();
-        unsigned char type = _byteVector[_i];
-        skip();
-        // Skip next word
-        skip();
-
-        std::vector<double>      Vec_data;     // Double data
-        std::vector<std::string> Vec_header;     // String/Char data
-
-        int remnum = num;
-
-        if (type == 'C') {
-            remnum = num * 8;
+    const std::vector<BYTE> bytes = readFile(filename);
+    RecordReader reader(bytes);
+    try
+    {
+        while (reader.remaining() > 0)
+        {
+            readArray(reader, Data);
         }
-
-        int buflen = 0;
-        int bufnum = 0;
-        int maxNum = 0;
-        while (remnum > 0) {
-            buflen = uChar2Int_b();
-
-            if (type == 'D') {
-                bufnum = buflen / 8;
-                maxNum = _i + buflen;
-            } else if (type == 'C') {
-                bufnum = buflen;
-                maxNum = _i + buflen;
-            } else {
-                bufnum = buflen / 4;
-                maxNum = _i + buflen;
-            }
-
-            switch (type) {
-            case 'L':    // Logical or boolean is considered the same as Integer
-            case 'I':{   // Integer
-
-                while (_i < maxNum) {
-                    Vec_data.push_back(uChar2Int_b());
-                }
-
-                break;
-            }
-            case 'R':{   // Real
-
-                while (_i < maxNum) {
-                    Vec_data.push_back(uChar2Real_b());
-                }
-
-                break;
-            }
-            case 'D':{   // Double
-
-                while (_i < maxNum) {
-                    Vec_data.push_back(uChar2Doub_b());
-                }
-
-                break;
-            }
-            case 'C':{ // Character
-
-                while (_i < maxNum) {
-                    Vec_header.push_back(uChar2Str_b());
-                }
-                break;
-            }
-            default:
-                break;
-            }
-
-            remnum = remnum - bufnum;
-            // Skip next word
-            skip();
-        }
-
-        switch (type) {
-        case 'L':    // Logical or boolean is considered the same as Integer
-        case 'I':    // Integer
-        case 'R':    // Real
-        case 'D':{   // Double
-            if (Data.DATA.find(keyword) == Data.DATA.end()) {
-                Data.DATA[keyword] = Double2D{Vec_data};
-            } else {
-                Double2D vect = Data.DATA.at(keyword);
-                if ((vect[0].size() != Vec_data.size()) && (vect.size() < 2)) {
-                    Data.DATA[keyword][0].insert(Data.DATA[keyword][0].end(), Vec_data.begin(), Vec_data.end());
-                } else {
-                    Data.DATA[keyword].push_back(Vec_data);
-                }
-            }
-            break;
-        }
-        case 'C':{   // Character
-            if (Data.HEADER.find(keyword) == Data.HEADER.end()) {
-                Data.HEADER[keyword] = String2D{Vec_header};
-            } else {
-                String2D vect = Data.HEADER.at(keyword);
-                if ((vect[0].size() != Vec_header.size()) && (vect.size() < 2)) {
-                    Data.HEADER[keyword][0].insert(Data.HEADER[keyword][0].end(), Vec_header.begin(), Vec_header.end());
-                } else {
-                    Data.HEADER[keyword].push_back(Vec_header);
-                }
-            }
-            break;
-        }
-        default:
-            break;
-        }
-        // Skip next word
-        skip();
+    }
+    catch (const std::runtime_error &error)
+    {
+        std::cerr << filename << ": " << error.what() << "; the rest of the file is ignored\n";
     }
 }
 
-/**
- * Retrieves the value associated with the given key.
- *
- * @param key The key to look up the value for.
- * @return The value associated with the given key.
- */
 Double2D READ_ECL::value(const std::string &key)
 {
-    // Check if key exists
-    if (Data.DATA.find(key) == Data.DATA.end()) {
-        std::cout << "Could not find " << key << std::endl;
-        return Double2D();
-    }
-
-    return Data.DATA.at(key);
+    const Double2D *rows = findRows(Data.DATA, key);
+    return rows ? *rows : Double2D();
 }
 
-/**
- * Retrieves the value from the specified column for the given key.
- *
- * @param key The key to search for.
- * @param col The column index to retrieve the value from.
- * @return A vector of double values from the specified column for the given key.
- */
 std::vector<double> READ_ECL::value(const std::string &key, int col)
 {
-    // Check if key exists
-    if (Data.DATA.find(key) == Data.DATA.end()) {
-        std::cout << "Could not find " << key << std::endl;
-        return std::vector<double>();
-    }
-
-    return Data.DATA.at(key)[col];
+    return copyRow(Data.DATA, key, col);
 }
 
-/**
- * Retrieves the name associated with the given key.
- *
- * @param key The key for which to retrieve the name.
- * @return The name associated with the key.
- */
 String2D READ_ECL::name(const std::string &key)
 {
-    // Check if key exists
-    if (Data.HEADER.find(key) == Data.HEADER.end()) {
-        std::cout << "Could not find " << key << std::endl;
-        return String2D();
-    }
-
-    return Data.HEADER.at(key);
+    const String2D *rows = findRows(Data.HEADER, key);
+    return rows ? *rows : String2D();
 }
 
-/**
- * Retrieves the names from the specified key and column in the ECL file.
- *
- * @param key The key to search for.
- * @param col The column index to retrieve the names from.
- * @return A vector of strings containing the names.
- */
 std::vector<std::string> READ_ECL::name(const std::string &key, int col)
 {
-    // Check if key exists
-    if (Data.HEADER.find(key) == Data.HEADER.end()) {
-        std::cout << "Could not find " << key << std::endl;
-        return std::vector<std::string>();
-    }
-
-    return Data.HEADER.at(key)[col];
+    return copyRow(Data.HEADER, key, col);
 }
 
-/**
- * Prints the elements of a vector associated with the given key.
- *
- * @param key The key associated with the vector.
- */
 void READ_ECL::printVector(const std::string &key)
 {
-    // Check if key exists
-    if (Data.DATA.find(key) == Data.DATA.end()) {
-        std::cout << "Could not find " << key << std::endl;
+    const Double2D *rows = findRows(Data.DATA, key);
+    if (!rows)
+    {
         return;
     }
-    Double2D vect = Data.DATA.at(key);
-
-    for (int i = 0; i < vect.size(); i++) {
-        for (int j = 0; j < vect[i].size(); j++) {
-            std::cout << vect[i][j] << " ";
+    for (const auto &row : *rows)
+    {
+        for (double v : row)
+        {
+            std::cout << v << " ";
         }
-        std::cout << std::endl;
+        std::cout << '\n';
     }
+    std::cout.flush();
 }
 
-/**
- * @brief Creates an instance of the READ_ECL class.
- * 
- * This function creates an instance of the READ_ECL class and initializes it with the specified filename.
- * 
- * @param filename The name of the file to be read.
- */
 void READ_ECL::CreateInstance(const std::string &filename)
 {
-    if (!READ_ECL::_instance) {
-        READ_ECL::_instance = std::make_shared<READ_ECL>(filename);
-    }
+    _instance = std::make_shared<READ_ECL>(filename);
 }
 
-/**
- * @brief Returns a shared pointer to the singleton instance of the READ_ECL class.
- *
- * This function is used to obtain a shared pointer to the singleton instance of the READ_ECL class.
- * The singleton pattern ensures that only one instance of the class is created throughout the program's lifetime.
- *
- * @return A shared pointer to the singleton instance of the READ_ECL class.
- */
 std::shared_ptr<READ_ECL> READ_ECL::getInstance()
 {
-    return READ_ECL::_instance;
-}
-
-
-/**
- * @brief Reads the contents of a file and returns them as a vector of bytes. 
- * adopted from https://stackoverflow.com/a/21802936/4027652
- * 
- * @param filename The name of the file to read.
- * @return std::vector<BYTE> The contents of the file as a vector of bytes.
- */
-std::vector<BYTE> READ_ECL::byteArray(const char *filename)
-{
-    std::vector<BYTE> vec;
-    // open the file:
-    std::ifstream file(filename, std::ios::binary);
-
-    if (!file.is_open()) {
-        std::cout << "failed to open " << filename << '\n';
-    } else {
-
-        // Stop eating new lines in binary mode!!!
-        file.unsetf(std::ios::skipws);
-
-        // get its size:
-        std::streampos fileSize;
-
-        file.seekg(0, std::ios::end);
-        fileSize = file.tellg();
-        file.seekg(0, std::ios::beg);
-
-        // reserve capacity
-        vec.reserve(fileSize);
-
-        // read the data:
-        vec.insert(vec.begin(),
-                   std::istream_iterator<BYTE>(file),
-                   std::istream_iterator<BYTE>());
-    }
-    return vec;
-}
-
-/**
- * Converts an unsigned char to a string representation.
- *
- * @return The string representation of the unsigned char.
- */
-std::string READ_ECL::uChar2Str_b()
-{
-    _i += 8;
-    return std::string(reinterpret_cast<const char *>(&_byteVector.data()[_i-8]), 8);
-}
-
-
-// TODO: find a way to not construct a new vector
-/**
- * Converts an unsigned char to an integer.
- *
- * @return The converted integer value.
- */
-int READ_ECL::uChar2Int_b()
-{
-    _temp4[3] = _byteVector[_i];
-    _temp4[2] = _byteVector[_i+1];
-    _temp4[1] = _byteVector[_i+2];
-    _temp4[0] = _byteVector[_i+3];
-    _i += 4;
-
-    return *reinterpret_cast<const int32_t*>(&_temp4[0]);
-}
-
-/**
- * Converts an unsigned char value to a double value.
- *
- * @return The converted double value.
- */
-double READ_ECL::uChar2Doub_b()
-{
-    _temp8[7] = _byteVector[_i];
-    _temp8[6] = _byteVector[_i+1];
-    _temp8[5] = _byteVector[_i+2];
-    _temp8[4] = _byteVector[_i+3];
-    _temp8[3] = _byteVector[_i+4];
-    _temp8[2] = _byteVector[_i+5];
-    _temp8[1] = _byteVector[_i+6];
-    _temp8[0] = _byteVector[_i+7];
-    _i += 8;
-
-    return *reinterpret_cast<const double*>(&_temp8[0]);
-}
-
-/**
- * Converts an unsigned char value to a float value.
- *
- * @return The converted float value.
- */
-float READ_ECL::uChar2Real_b()
-{
-    _temp4[3] = _byteVector[_i];
-    _temp4[2] = _byteVector[_i+1];
-    _temp4[1] = _byteVector[_i+2];
-    _temp4[0] = _byteVector[_i+3];
-    _i += 4;
-
-    return *reinterpret_cast<const float*>(&_temp4[0]);
-}
-
-void READ_ECL::skip()
-{
-    _i += 4;
+    return _instance;
 }

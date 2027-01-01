@@ -1,6 +1,6 @@
+#include "read_ecl.h"
 #include "pybind11/pybind11.h"
 #include <pybind11/stl_bind.h>
-#include "read_ecl.h"
 
 // https://github.com/tiger-punch-sports-club/pybind11-tutorial
 
@@ -31,5 +31,4 @@ PYBIND11_MODULE(read_ecl4py, m)
         .def(pybind11::init<const std::string &>())
         .def("printVector", &READ_ECL::printVector)
         .def_readonly("Data", &READ_ECL::Data);
-
 }
